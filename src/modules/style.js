@@ -51,10 +51,32 @@ const setStyle = ({ detail: settings }) => {
     ${
         shouldBlurVideos
             ? // a scene change can't wait for a fade-in, so video blurs instantly
-              `video.hb-blur { transition: none !important; }`
+              `video.hb-blur { transition: none !important; }
+    .hb-region {
+      position: absolute !important;
+      backdrop-filter: blur(${_settings.getBlurAmount()}px) ${
+          _settings.isGray() ? "grayscale(100%)" : ""
+      } !important;
+    }`
             : ""
     }
+    .hb-region-layer {
+      position: absolute !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+      overflow: hidden !important;
+      pointer-events: none !important;
+      transform: none !important;
+    }
   `;
+    if (shouldBlurVideos && shouldUnblurVideosOnHover) {
+        hbStyleSheet.innerHTML += `
+		video:hover + .hb-region-layer .hb-region {
+			backdrop-filter: none !important;
+		  }
+	`;
+    }
     if (unblurSelectors) {
         hbStyleSheet.innerHTML += `
 		${unblurSelectors} {

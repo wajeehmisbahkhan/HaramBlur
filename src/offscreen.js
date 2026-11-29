@@ -1,6 +1,6 @@
 import {
     containsNsfw,
-    containsGenderFace,
+    matchingGenderFaces,
     Detector,
 } from "./modules/detector.js";
 import Queue from "./modules/queues.js";
@@ -46,10 +46,15 @@ const handleVideoDetection = async (request, sender, sendResponse) => {
     }
     activeFrame = true;
     frameImage.onload = () => {
-        runDetection(frameImage, true)
-            .then((result) => {
+        detect(frameImage, true)
+            .then(({ result, regions }) => {
                 activeFrame = false;
-                sendResponse({ type: "detectionResult", result, timestamp });
+                sendResponse({
+                    type: "detectionResult",
+                    result,
+                    regions,
+                    timestamp,
+                });
             })
             .catch((e) => {
                 console.log("HB== error in detectImage", e);
@@ -78,35 +83,33 @@ const startListening = () => {
     });
 };
 
-const runDetection = async (img, isVideo = false) => {
-    if (!settings?.shouldDetect() || !img) return false;
+// resolves to { result: "nsfw" | "face" | false, regions }, where regions are the
+// normalized [x, y, width, height] boxes of the matching faces
+const detect = async (img, isVideo = false) => {
+    if (!settings?.shouldDetect() || !img) return { result: false };
     const tensor = detector.human.tf.browser.fromPixels(img);
-    // console.log("tensors count", human.tf.memory().numTensors);
-    const nsfwResult = await detector.nsfwModelClassify(tensor);
-    // console.log("offscreen nsfw result", nsfwResult);
-    const strictness = settings.getStrictness() * (isVideo ? 0.75 : 1); // makes detection less strict for videos (to reduce false positives)
-    activeFrame = false;
-    if (containsNsfw(nsfwResult, strictness)) {
-        detector.human.tf.dispose(tensor);
-        return "nsfw";
-    }
-    if (!settings.shouldDetectGender()) {
-        detector.human.tf.dispose(tensor);
-        return false; // no need to run gender detection if it's not enabled
-    }
-    const predictions = await detector.humanModelClassify(tensor);
-    // console.log("offscreen human result", predictions);
-    detector.human.tf.dispose(tensor);
-    if (
-        containsGenderFace(
+    try {
+        const nsfwResult = await detector.nsfwModelClassify(tensor);
+        const strictness = settings.getStrictness() * (isVideo ? 0.75 : 1); // makes detection less strict for videos (to reduce false positives)
+        activeFrame = false;
+        // the nsfw model classifies the whole frame, so it has no region to report
+        if (containsNsfw(nsfwResult, strictness)) return { result: "nsfw" };
+        if (!settings.shouldDetectGender()) return { result: false };
+        const predictions = await detector.humanModelClassify(tensor);
+        const faces = matchingGenderFaces(
             predictions,
             settings.shouldDetectMale(),
             settings.shouldDetectFemale()
-        )
-    )
-        return "face";
-    return false;
+        );
+        if (!faces.length) return { result: false };
+        return { result: "face", regions: faces.map((face) => face.boxRaw) };
+    } finally {
+        detector.human.tf.dispose(tensor);
+    }
 };
+
+const runDetection = async (img, isVideo = false) =>
+    (await detect(img, isVideo)).result;
 
 const init = async () => {
     let _settings = await new Promise((resolve) => {

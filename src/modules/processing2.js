@@ -11,8 +11,6 @@ import { STATUSES } from "../constants.js";
 
 const FRAME_RATE = 1000 / 25; // 25 fps
 
-// threshold for number of consecutive frames that need to be positive for the image to be considered positive
-const POSITIVE_THRESHOLD = 1; //at 25 fps, this is 0.04 seconds of consecutive positive detections
 // threshold for number of consecutive frames that need to be negative for the image to be considered negative
 const NEGATIVE_THRESHOLD = 3; //at 25 fps, this is 0.12 seconds of consecutive negative detections
 // clear results older than this (in video seconds) no longer describe what's on screen
@@ -23,8 +21,26 @@ const HAVE_CURRENT_DATA = 2;
 // frames are shrunk to this size to cheaply compare them for scene changes
 const SCENE_WIDTH = 32;
 const SCENE_HEIGHT = 18;
-// average per-pixel brightness change (0-255) that counts as a new scene
-const SCENE_CHANGE_THRESHOLD = 20;
+// average per-pixel brightness change (0-255) that counts as a new scene;
+// high enough that pans, lighting shifts and moving subjects don't trigger it, only real cuts
+const SCENE_CHANGE_THRESHOLD = 40;
+// a face box grows by these multiples of its own size to cover the hair, shoulders and
+// motion between detections, then extends down to the bottom of the frame to cover the body
+const REGION_PAD_X = 1;
+const REGION_PAD_TOP = 0.6;
+// boxes from the previous detection are kept alongside the latest to cover a moving person
+const REGION_HISTORY = 2;
+/**
+ * How much of a video is covered.
+ * FULL: the whole video is blurred (unchecked, or nsfw, which the model can't localize).
+ * REGIONS: only the areas around detected faces are blurred.
+ * NONE: nothing is blurred.
+ */
+const BLUR_MODES = {
+    FULL: "FULL",
+    REGIONS: "REGIONS",
+    NONE: "NONE",
+};
 /**
  * Object containing the possible results of image processing.
  * @typedef {Object} RESULTS
@@ -125,12 +141,157 @@ const processFrame = async (video, { width, height }) => {
     });
 };
 
+// turns a normalized face box [x, y, w, h] into the area to blur: the face, padded, down to the frame's bottom
+const faceToRegion = ([x, y, w, h]) => {
+    const left = Math.max(0, x - w * REGION_PAD_X);
+    const right = Math.min(1, x + w * (1 + REGION_PAD_X));
+    const top = Math.max(0, y - h * REGION_PAD_TOP);
+    return { left, top, width: right - left, height: 1 - top };
+};
+
+// the rectangle the video's picture is drawn in, accounting for borders, padding and letterboxing
+const getPictureRect = (video) => {
+    const rect = video.getBoundingClientRect();
+    const style = getComputedStyle(video);
+    const px = (prop) => parseFloat(style[prop]) || 0;
+    const boxLeft = rect.left + video.clientLeft + px("paddingLeft");
+    const boxTop = rect.top + video.clientTop + px("paddingTop");
+    const boxWidth = Math.max(
+        0,
+        video.clientWidth - px("paddingLeft") - px("paddingRight")
+    );
+    const boxHeight = Math.max(
+        0,
+        video.clientHeight - px("paddingTop") - px("paddingBottom")
+    );
+    const { videoWidth, videoHeight } = video;
+    if (!videoWidth || !videoHeight || style.objectFit === "fill") {
+        return {
+            left: boxLeft,
+            top: boxTop,
+            width: boxWidth,
+            height: boxHeight,
+        };
+    }
+    const fit =
+        style.objectFit === "cover"
+            ? Math.max
+            : style.objectFit === "none"
+              ? () => 1
+              : Math.min;
+    const scale = fit(boxWidth / videoWidth, boxHeight / videoHeight);
+    const width = videoWidth * scale;
+    const height = videoHeight * scale;
+    return {
+        left: boxLeft + (boxWidth - width) / 2,
+        top: boxTop + (boxHeight - height) / 2,
+        width,
+        height,
+    };
+};
+
+const removeRegionLayer = (video) => {
+    video.HBregionLayer?.remove();
+    video.HBregionLayer = null;
+};
+
+// the layer sits next to the video so it scrolls, clips and stacks with it
+const getRegionLayer = (video) => {
+    let layer = video.HBregionLayer;
+    if (layer && layer.previousElementSibling !== video) {
+        removeRegionLayer(video);
+        layer = null;
+    }
+    if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "hb-region-layer";
+        video.after(layer);
+        video.HBregionLayer = layer;
+        layer.HBregionsKey = null;
+    }
+    return layer;
+};
+
+const renderRegions = (video) => {
+    const layer = getRegionLayer(video);
+    const key = JSON.stringify(video.HBregions);
+    if (layer.HBregionsKey === key) return;
+    layer.HBregionsKey = key;
+    layer.replaceChildren(
+        ...video.HBregions.map(({ left, top, width, height }) => {
+            const region = document.createElement("div");
+            region.className = "hb-region";
+            region.style.left = `${left * 100}%`;
+            region.style.top = `${top * 100}%`;
+            region.style.width = `${width * 100}%`;
+            region.style.height = `${height * 100}%`;
+            return region;
+        })
+    );
+};
+
+const positionRegionLayer = (video) => {
+    const layer = video.HBregionLayer;
+    const picture = getPictureRect(video);
+    // the layer's rect is its containing block's origin plus its offset, whatever that block is
+    const current = layer.getBoundingClientRect();
+    const originLeft = current.left - (parseFloat(layer.style.left) || 0);
+    const originTop = current.top - (parseFloat(layer.style.top) || 0);
+    layer.style.left = `${picture.left - originLeft}px`;
+    layer.style.top = `${picture.top - originTop}px`;
+    layer.style.width = `${picture.width}px`;
+    layer.style.height = `${picture.height}px`;
+    const zIndex = getComputedStyle(video).zIndex;
+    layer.style.zIndex = zIndex === "auto" ? "" : zIndex;
+};
+
+// keeps the region layer over the video while it's shown, playing or not
+const trackRegions = (video) => {
+    if (video.HBregionRafId) return;
+    const step = () => {
+        video.HBregionRafId = null;
+        if (
+            video.HBblurMode !== BLUR_MODES.REGIONS ||
+            !video.isConnected ||
+            video.dataset.HBstatus === STATUSES.DISABLED
+        ) {
+            removeRegionLayer(video);
+            return;
+        }
+        // a fullscreen video hides its siblings, so fall back to covering all of it
+        if (document.fullscreenElement === video) {
+            removeRegionLayer(video);
+            video.classList.add("hb-blur");
+        } else {
+            video.classList.remove("hb-blur");
+            renderRegions(video);
+            positionRegionLayer(video);
+        }
+        video.HBregionRafId = requestAnimationFrame(step);
+    };
+    step();
+};
+
+const setBlurMode = (video, mode) => {
+    video.HBblurMode = mode;
+    if (mode === BLUR_MODES.FULL) {
+        video.classList.add("hb-blur");
+    } else if (mode === BLUR_MODES.NONE) {
+        video.classList.remove("hb-blur");
+    }
+    if (mode === BLUR_MODES.REGIONS) {
+        trackRegions(video);
+    } else {
+        removeRegionLayer(video);
+    }
+};
+
 const checkFrame = (video, dims) => {
     activeFrame = true;
     const capturedWhilePaused = video.paused;
     const capturedScene = video.HBscene;
     processFrame(video, dims)
-        .then(({ result, timestamp }) => {
+        .then(({ result, regions, timestamp }) => {
             if (result === "error") {
                 throw new Error("HB==Error from processFrame");
             }
@@ -143,12 +304,10 @@ const checkFrame = (video, dims) => {
             // a positive is never too old to act on, but a clear result has to describe what's on screen now,
             // so it can't come from before the latest scene change
             const isPositive = result === "nsfw" || result === "face";
-            if (
-                !isPositive &&
-                (video.HBscene !== capturedScene ||
-                    Math.abs(video.currentTime - timestamp) >
-                        STALE_FRAME_SECONDS)
-            ) {
+            const isFresh =
+                video.HBscene === capturedScene &&
+                Math.abs(video.currentTime - timestamp) <= STALE_FRAME_SECONDS;
+            if (!isPositive && !isFresh) {
                 return;
             }
 
@@ -159,7 +318,11 @@ const checkFrame = (video, dims) => {
                 video.currentTime === timestamp;
 
             // process the result
-            processVideoDetections(result, video, isConclusive);
+            processVideoDetections(result, video, {
+                regions,
+                isFresh,
+                isConclusive,
+            });
         })
         .catch((error) => {
             console.log("HB==Video detection loop error", error, video);
@@ -194,8 +357,10 @@ const checkPausedFrame = (video, attempt = 0) => {
 const blurUntilCleared = (video) => {
     if (video.dataset.HBstatus === STATUSES.DISABLED) return;
     video.HBscene = (video.HBscene ?? 0) + 1;
-    video.HBnegativeCount = 0;
-    video.classList.add("hb-blur");
+    video.HBcheckedCount = 0;
+    video.HBclearCount = 0;
+    video.HBregionHistory = [];
+    setBlurMode(video, BLUR_MODES.FULL);
 };
 
 // detection is far slower than playback, so blur on any cut to a new scene until the detector has seen it
@@ -246,6 +411,7 @@ const videoDetectionLoop = async (video, { width, height }) => {
 
     if (video.dataset.HBstatus === STATUSES.DISABLED) {
         video.classList.remove("hb-blur");
+        removeRegionLayer(video);
     }
     const isActive =
         !video.ended &&
@@ -336,38 +502,58 @@ const processVideo = async (node) => {
     }
 };
 
-const processVideoDetections = (result, video, isConclusive = false) => {
-    const currentPositiveCount = parseInt(video.HBpositiveCount ?? 0);
-    const currentNegativeCount = parseInt(video.HBnegativeCount ?? 0);
-    let shouldBlur = null;
-
-    if (result === "nsfw" || result === "face") {
-        video.dataset.HBresult =
-            result === "nsfw" ? RESULTS.NSFW : RESULTS.FACE;
-        video.HBpositiveCount = currentPositiveCount + 1;
-        video.HBnegativeCount = 0;
-        // if the positive count is greater than the threshold (i.e it's not a momentary blip), add the blur
-        if (video.HBpositiveCount >= POSITIVE_THRESHOLD) {
-            shouldBlur = true;
-            video.HBpositiveCount = 0;
-        }
-    } else {
-        video.dataset.HBresult = RESULTS.CLEAR;
-        video.HBnegativeCount = isConclusive
-            ? NEGATIVE_THRESHOLD
-            : currentNegativeCount + 1;
-        video.HBpositiveCount = 0;
-        // if the negative count is greater than the threshold (i.e it's not a momentary blip), remove the blur
-        if (video.HBnegativeCount >= NEGATIVE_THRESHOLD) {
-            shouldBlur = false;
-            video.HBnegativeCount = 0;
-        }
+const processVideoDetections = (
+    result,
+    video,
+    { regions = [], isFresh = true, isConclusive = false } = {}
+) => {
+    if (result === "nsfw") {
+        video.dataset.HBresult = RESULTS.NSFW;
+        video.HBcheckedCount = 0;
+        video.HBclearCount = 0;
+        setBlurMode(video, BLUR_MODES.FULL);
+        return;
     }
 
-    if (shouldBlur !== null) {
-        shouldBlur
-            ? video.classList.add("hb-blur")
-            : video.classList.remove("hb-blur");
+    if (result === "face") {
+        video.dataset.HBresult = RESULTS.FACE;
+        // boxes from an older frame may no longer line up with the person, so cover everything
+        if (!isFresh || !regions.length) {
+            video.HBcheckedCount = 0;
+            video.HBclearCount = 0;
+            setBlurMode(video, BLUR_MODES.FULL);
+            return;
+        }
+        video.HBregionHistory = [
+            regions.map(faceToRegion),
+            ...(video.HBregionHistory ?? []),
+        ].slice(0, REGION_HISTORY);
+        video.HBregions = video.HBregionHistory.flat();
+        video.HBclearCount = 0;
+    } else {
+        video.dataset.HBresult = RESULTS.CLEAR;
+        video.HBclearCount = isConclusive
+            ? NEGATIVE_THRESHOLD
+            : (video.HBclearCount ?? 0) + 1;
+    }
+    // frames confirmed free of nsfw, whether or not they had faces
+    video.HBcheckedCount = isConclusive
+        ? NEGATIVE_THRESHOLD
+        : (video.HBcheckedCount ?? 0) + 1;
+
+    // keep the full blur (fail closed) until enough frames show nothing outside the regions
+    if (
+        video.HBblurMode === BLUR_MODES.FULL &&
+        video.HBcheckedCount < NEGATIVE_THRESHOLD
+    ) {
+        return;
+    }
+    // a missed detection or two doesn't uncover a person, only a run of clear frames does
+    if (video.HBclearCount >= NEGATIVE_THRESHOLD) {
+        video.HBregionHistory = [];
+        setBlurMode(video, BLUR_MODES.NONE);
+    } else if (result === "face" || video.HBblurMode === BLUR_MODES.REGIONS) {
+        setBlurMode(video, BLUR_MODES.REGIONS);
     }
 };
 export { processImage, processVideo };

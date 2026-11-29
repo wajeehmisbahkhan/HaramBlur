@@ -345,24 +345,30 @@ const genderPredicate = (gender, score, detectMale, detectFemale) => {
     return false;
 };
 
-const containsGenderFace = (detections, detectMale, detectFemale) => {
-    if (!detections?.face?.length) {
-        return false;
+// the faces whose detected gender is set to be blurred
+const matchingGenderFaces = (detections, detectMale, detectFemale) => {
+    if (!detections?.face?.length || !(detectMale || detectFemale)) {
+        return [];
     }
-
-    const faces = detections.face;
-    if (detectMale || detectFemale)
-        return faces.some(
-            (face) =>
-                face.age > 20 &&
-                genderPredicate(
-                    face.gender,
-                    face.genderScore,
-                    detectMale,
-                    detectFemale
-                )
-        );
-    else return false;
+    return detections.face.filter(
+        (face) =>
+            face.age > 20 &&
+            genderPredicate(
+                face.gender,
+                face.genderScore,
+                detectMale,
+                detectFemale
+            )
+    );
 };
+
+const containsGenderFace = (detections, detectMale, detectFemale) =>
+    matchingGenderFaces(detections, detectMale, detectFemale).length > 0;
 // export the human variable and the HUMAN_CONFIG object
-export { getNsfwClasses, containsNsfw, containsGenderFace, Detector };
+export {
+    getNsfwClasses,
+    containsNsfw,
+    containsGenderFace,
+    matchingGenderFaces,
+    Detector,
+};
