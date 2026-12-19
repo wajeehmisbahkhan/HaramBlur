@@ -8,6 +8,7 @@ const defaultSettings = {
     blurVideos: true,
     blurMale: false,
     blurFemale: true,
+    blurNsfw: false,
     unblurImages: false,
     unblurVideos: false,
     gray: true,

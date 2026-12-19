@@ -16,6 +16,17 @@ for (const build of process.argv.slice(2)) {
         .split("\n")
         .filter(Boolean)
         .map((l) => JSON.parse(l));
+    // DEVICE=CrOS limits to sessions whose browser matches, e.g. when several devices ran a build
+    const device = process.env.DEVICE;
+    const sessions = new Set(
+        events
+            .filter(
+                (e) =>
+                    e.type === "hello" &&
+                    (!device || e.userAgent?.includes(device))
+            )
+            .map((e) => e.session)
+    );
     const clips = {};
     const clip = (name) =>
         (clips[name] ??= {
@@ -25,7 +36,7 @@ for (const build of process.argv.slice(2)) {
             reasons: {},
         });
     for (const e of events) {
-        if (!e.clip) continue;
+        if (!e.clip || !sessions.has(e.session)) continue;
         const c = clip(e.clip);
         if (e.type === "detect" && e.result !== "skipped" && !e.paused)
             c.detects.push(e);

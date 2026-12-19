@@ -19,6 +19,11 @@ class Settings {
         return this._settings.blurFemale;
     }
 
+    shouldDetectNsfw() {
+        if (!this._settings.status) return false;
+        return this._settings.blurNsfw === true;
+    }
+
     shouldDetectGender() {
         if (!this._settings.status) return false;
         return this.shouldDetectMale() || this.shouldDetectFemale();

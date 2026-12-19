@@ -6,6 +6,9 @@ export const DEFAULT_SETTINGS = {
     blurVideos: true,
     blurMale: false,
     blurFemale: true,
+    // off by default in the family fork: gender blur is the focus, and the nsfw model
+    // doubles detection time and misfires on ordinary scenes
+    blurNsfw: false,
     unblurImages: false,
     unblurVideos: false,
     gray: true,

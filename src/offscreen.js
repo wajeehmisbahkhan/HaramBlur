@@ -14,7 +14,8 @@ var detector = new Detector();
 const loadModels = async () => {
     try {
         await detector.initHuman();
-        await detector.initNsfwModel();
+        // loaded on first use otherwise (nsfwModelClassify), so turning the setting on later works
+        if (settings.shouldDetectNsfw()) await detector.initNsfwModel();
         detector.human.events?.addEventListener("error", (e) => {
             chrome.runtime.sendMessage({ type: "reloadExtension" });
         });
@@ -94,17 +95,19 @@ const detect = async (img, isVideo = false) => {
     if (!settings?.shouldDetect() || !img) return { result: false };
     const tensor = detector.human.tf.browser.fromPixels(img);
     try {
-        const nsfwResult = await detector.nsfwModelClassify(tensor);
-        // less strict for videos: a single frame of an ordinary scene often reads as "sexy"
-        const strictness = settings.getStrictness() * (isVideo ? 0.5 : 1);
-        activeFrame = false;
-        // the nsfw model classifies the whole frame, so it has no region to report
-        // top classes, so debug builds can show how close frames come to the threshold
-        const nsfwScores = nsfwResult?.map(
-            (c) => `${c.className}:${c.probability.toFixed(2)}`
-        );
-        if (containsNsfw(nsfwResult, strictness))
-            return { result: "nsfw", nsfwScores };
+        let nsfwScores;
+        if (settings.shouldDetectNsfw()) {
+            const nsfwResult = await detector.nsfwModelClassify(tensor);
+            // less strict for videos: a single frame of an ordinary scene often reads as "sexy"
+            const strictness = settings.getStrictness() * (isVideo ? 0.5 : 1);
+            // top classes, so debug builds can show how close frames come to the threshold
+            nsfwScores = nsfwResult?.map(
+                (c) => `${c.className}:${c.probability.toFixed(2)}`
+            );
+            // the nsfw model classifies the whole frame, so it has no region to report
+            if (containsNsfw(nsfwResult, strictness))
+                return { result: "nsfw", nsfwScores };
+        }
         if (!settings.shouldDetectGender())
             return { result: false, nsfwScores };
         const predictions = await detector.humanModelClassify(tensor);

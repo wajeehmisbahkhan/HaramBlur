@@ -7,6 +7,7 @@ const refreshableSettings = [
     "blurVideos",
     "blurMale",
     "blurFemale",
+    "blurNsfw",
     "unblurImages",
     "unblurVideos",
     "blurryStartMode",
@@ -99,6 +100,8 @@ function displaySettings(settings) {
     document.querySelector("input[name=blurMale]").checked = settings.blurMale;
     document.querySelector("input[name=blurFemale]").checked =
         settings.blurFemale;
+    document.querySelector("input[name=blurNsfw]").checked =
+        settings.blurNsfw ?? false;
     document.querySelector("input[name=unblurImages]").checked =
         settings.unblurImages;
     document.querySelector("input[name=unblurVideos]").checked =
@@ -128,6 +131,9 @@ function addListeners() {
     document
         .querySelector("input[name=blurFemale]")
         .addEventListener("change", updateCheckbox("blurFemale"));
+    document
+        .querySelector("input[name=blurNsfw]")
+        .addEventListener("change", updateCheckbox("blurNsfw"));
     document
         .querySelector("input[name=blurAmount]")
         .addEventListener("change", updateBlurAmount);
