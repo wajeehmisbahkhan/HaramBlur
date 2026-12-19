@@ -102,6 +102,7 @@ function displaySettings(settings) {
         settings.blurFemale;
     document.querySelector("input[name=blurNsfw]").checked =
         settings.blurNsfw ?? false;
+    showStrictness();
     document.querySelector("input[name=unblurImages]").checked =
         settings.unblurImages;
     document.querySelector("input[name=unblurVideos]").checked =
@@ -217,11 +218,17 @@ function updateStrictness() {
     showRefreshMessage("strictness");
 }
 
+// strictness only affects the explicit-content check, so it's hidden while that's off
+function showStrictness() {
+    document.getElementById("strictness-section").hidden = !settings.blurNsfw;
+}
+
 function updateCheckbox(key) {
     return function () {
         settings[key] = document.querySelector(
             "input[name=" + key + "]"
         ).checked;
+        if (key === "blurNsfw") showStrictness();
         chrome.storage.sync.set({ "hb-settings": settings });
         sendUpdatedSettings(key);
         showRefreshMessage(key);
