@@ -1,0 +1,103 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>HaramBlur debug test</title>
+        <style>
+            body {
+                font-family: system-ui, sans-serif;
+                margin: 16px;
+                background: #f4f4f4;
+            }
+            #player {
+                width: 100%;
+                max-width: 960px;
+                aspect-ratio: 16 / 9;
+                background: #000;
+                display: block;
+            }
+            #status {
+                margin: 8px 0;
+                font-size: 14px;
+                color: #333;
+            }
+            .warn {
+                color: #b00;
+                font-weight: bold;
+            }
+        </style>
+    </head>
+    <body>
+        <h3>HaramBlur debug test</h3>
+        <div id="status">Loading…</div>
+        <video id="player" muted playsinline autoplay></video>
+        <p>
+            Keep this tab open and visible. It plays every clip in turn and
+            reloads itself whenever a new debug build is synced.
+        </p>
+        <script>
+            const player = document.getElementById("player");
+            const statusEl = document.getElementById("status");
+            let videos = [];
+            let index = 0;
+            let build = null;
+            let synced = null;
+
+            const render = () => {
+                const clip = videos[index] ?? "-";
+                statusEl.innerHTML =
+                    `Clip ${videos.length ? index + 1 : 0}/${videos.length}: <b>${clip}</b>` +
+                    ` &middot; server build ${build ?? "?"} &middot; device has ${synced ?? "not synced"}` +
+                    (document.hidden
+                        ? ' &middot; <span class="warn">tab hidden: detection is paused</span>'
+                        : "");
+            };
+
+            const playNext = () => {
+                if (!videos.length) {
+                    statusEl.textContent =
+                        "No clips: put .mp4 files in debug/videos on the Mac.";
+                    return;
+                }
+                index = (index + 1) % videos.length;
+                start();
+            };
+
+            const start = () => {
+                player.src = `/videos/${encodeURIComponent(videos[index])}`;
+                player.play().catch(() => {});
+                render();
+            };
+
+            player.addEventListener("ended", playNext);
+            player.addEventListener("error", () => setTimeout(playNext, 1000));
+            document.addEventListener("visibilitychange", render);
+
+            const poll = async () => {
+                try {
+                    const status = await (await fetch("/status")).json();
+                    build = status.build;
+                    // a new build reloads the extension, which orphans this page's content script
+                    if (synced && status.synced && status.synced !== synced) {
+                        statusEl.textContent = `New build ${status.synced} synced, reloading…`;
+                        setTimeout(() => location.reload(), 5000);
+                        return;
+                    }
+                    synced = status.synced;
+                    render();
+                } catch (e) {
+                    statusEl.innerHTML =
+                        '<span class="warn">Debug server unreachable</span>';
+                }
+                setTimeout(poll, 2000);
+            };
+
+            (async () => {
+                videos = await (await fetch("/test/videos.json")).json();
+                if (videos.length) start();
+                else playNext();
+                poll();
+            })();
+        </script>
+    </body>
+</html>

@@ -5,6 +5,7 @@ import {
 } from "./modules/detector.js";
 import Queue from "./modules/queues.js";
 import Settings from "./modules/settings.js";
+import { startDebug } from "./modules/debug-offscreen.js";
 
 var settings;
 var queue;
@@ -45,15 +46,19 @@ const handleVideoDetection = async (request, sender, sendResponse) => {
         return;
     }
     activeFrame = true;
+    const receivedAt = performance.now();
     frameImage.onload = () => {
         detect(frameImage, true)
-            .then(({ result, regions }) => {
+            .then(({ result, regions, nsfwScores }) => {
                 activeFrame = false;
                 sendResponse({
                     type: "detectionResult",
                     result,
                     regions,
                     timestamp,
+                    nsfwScores,
+                    // decode + inference time, to tell model speed apart from messaging overhead
+                    inferMs: Math.round(performance.now() - receivedAt),
                 });
             })
             .catch((e) => {
@@ -90,19 +95,30 @@ const detect = async (img, isVideo = false) => {
     const tensor = detector.human.tf.browser.fromPixels(img);
     try {
         const nsfwResult = await detector.nsfwModelClassify(tensor);
-        const strictness = settings.getStrictness() * (isVideo ? 0.75 : 1); // makes detection less strict for videos (to reduce false positives)
+        // less strict for videos: a single frame of an ordinary scene often reads as "sexy"
+        const strictness = settings.getStrictness() * (isVideo ? 0.5 : 1);
         activeFrame = false;
         // the nsfw model classifies the whole frame, so it has no region to report
-        if (containsNsfw(nsfwResult, strictness)) return { result: "nsfw" };
-        if (!settings.shouldDetectGender()) return { result: false };
+        // top classes, so debug builds can show how close frames come to the threshold
+        const nsfwScores = nsfwResult?.map(
+            (c) => `${c.className}:${c.probability.toFixed(2)}`
+        );
+        if (containsNsfw(nsfwResult, strictness))
+            return { result: "nsfw", nsfwScores };
+        if (!settings.shouldDetectGender())
+            return { result: false, nsfwScores };
         const predictions = await detector.humanModelClassify(tensor);
         const faces = matchingGenderFaces(
             predictions,
             settings.shouldDetectMale(),
             settings.shouldDetectFemale()
         );
-        if (!faces.length) return { result: false };
-        return { result: "face", regions: faces.map((face) => face.boxRaw) };
+        if (!faces.length) return { result: false, nsfwScores };
+        return {
+            result: "face",
+            regions: faces.map((face) => face.boxRaw),
+            nsfwScores,
+        };
     } finally {
         detector.human.tf.dispose(tensor);
     }
@@ -130,6 +146,7 @@ const init = async () => {
 
     queue = new Queue(runDetection);
     startListening();
+    startDebug(detector);
 };
 
 init();

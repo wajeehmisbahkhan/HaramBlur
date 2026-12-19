@@ -68,6 +68,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             checked: request.status,
         });
         return true;
+    } else if (
+        request.type === "hbDebugReload" &&
+        sender.url === chrome.runtime.getURL("src/offscreen.html")
+    ) {
+        // debug builds only: the offscreen document saw a newer build synced to disk
+        chrome.runtime.reload();
     } else if (request.type === "reloadExtension") {
         // kill the offscreen document
         chrome?.offscreen?.closeDocument();

@@ -2,3 +2,6 @@ node_modules
 dist
 .vscode
 extension.zip
+debug/out
+debug/logs
+debug/videos

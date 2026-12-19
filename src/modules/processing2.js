@@ -8,13 +8,26 @@ import {
 } from "./helpers";
 import { removeBlurryStart } from "./style";
 import { STATUSES } from "../constants.js";
+import {
+    debugEvent,
+    debugVideo,
+    debugModeChange,
+    debugTick,
+    debugSceneCost,
+    isDebug,
+} from "./debug.js";
 
 const FRAME_RATE = 1000 / 25; // 25 fps
 
 // threshold for number of consecutive frames that need to be negative for the image to be considered negative
-const NEGATIVE_THRESHOLD = 3; //at 25 fps, this is 0.12 seconds of consecutive negative detections
-// clear results older than this (in video seconds) no longer describe what's on screen
+// two, not one, so a single missed detection can't uncover anything
+const NEGATIVE_THRESHOLD = 2;
+// clear results older than this (in video seconds) no longer describe what's on screen.
+// Slow devices can't detect within the minimum, so the window stretches to the measured
+// detection time, up to the maximum; cuts to a new scene re-blur regardless.
 const STALE_FRAME_SECONDS = 0.5;
+const MAX_STALE_FRAME_SECONDS = 2;
+const STALE_LATENCY_MARGIN = 1.5;
 const FRAME_RESPONSE_TIMEOUT = 5000;
 const PAUSED_CHECK_RETRIES = 50;
 const HAVE_CURRENT_DATA = 2;
@@ -58,6 +71,18 @@ const RESULTS = {
 
 let activeFrame = false;
 let canv, ctx, sceneCtx;
+// smoothed time from drawing a frame to getting its result, in seconds
+let detectionLatency = 0;
+// smoothed time one scene check takes, in ms; checks are spaced so they take at most
+// 1 / SCENE_CHECK_SHARE of the time (every frame on fast devices, ~10 a second on slow ones)
+let sceneCheckCost = 0;
+const SCENE_CHECK_SHARE = 8;
+
+const staleWindow = () =>
+    Math.min(
+        MAX_STALE_FRAME_SECONDS,
+        Math.max(STALE_FRAME_SECONDS, detectionLatency * STALE_LATENCY_MARGIN)
+    );
 
 const processImage = (node, STATUSES) => {
     try {
@@ -108,12 +133,22 @@ const processFrame = async (video, { width, height }) => {
     }
     return new Promise(async (resolve, reject) => {
         try {
+            const drawStart = performance.now();
+            const drawnAt = video.currentTime;
             ctx.drawImage(video, 0, 0, width, height);
+            const encodeStart = performance.now();
 
             const blob = await canvToBlob(canv, {
                 type: "image/jpeg",
                 quality: 0.6,
             });
+            const timing = isDebug && {
+                drawMs: Math.round(encodeStart - drawStart),
+                encodeMs: Math.round(performance.now() - encodeStart),
+                drawnAt,
+                canvas: `${canv.width}x${canv.height}`,
+                bytes: blob.size,
+            };
             let data = URL.createObjectURL(blob);
             // never let a lost response stall detection for the whole tab
             const timeout = setTimeout(() => {
@@ -125,14 +160,19 @@ const processFrame = async (video, { width, height }) => {
                     type: "videoDetection",
                     frame: {
                         data: data,
-                        timestamp: video.currentTime,
+                        // the time of the drawn frame, not of sending it: encoding can take a while
+                        timestamp: drawnAt,
                     },
                 },
                 (response) => {
                     clearTimeout(timeout);
                     // revoke the object url to free up memory
                     URL.revokeObjectURL(data);
-                    resolve(response ?? { result: "skipped" });
+                    resolve(
+                        response
+                            ? { ...response, timing }
+                            : { result: "skipped" }
+                    );
                 }
             );
         } catch (e) {
@@ -272,7 +312,8 @@ const trackRegions = (video) => {
     step();
 };
 
-const setBlurMode = (video, mode) => {
+const setBlurMode = (video, mode, reason) => {
+    debugModeChange(video, mode, reason);
     video.HBblurMode = mode;
     if (mode === BLUR_MODES.FULL) {
         video.classList.add("hb-blur");
@@ -290,8 +331,15 @@ const checkFrame = (video, dims) => {
     activeFrame = true;
     const capturedWhilePaused = video.paused;
     const capturedScene = video.HBscene;
+    const sentAt = performance.now();
     processFrame(video, dims)
-        .then(({ result, regions, timestamp }) => {
+        .then(({ result, regions, timestamp, inferMs, timing, nsfwScores }) => {
+            if (result !== "skipped" && result !== "error") {
+                const latency = (performance.now() - sentAt) / 1000;
+                detectionLatency = detectionLatency
+                    ? detectionLatency * 0.8 + latency * 0.2
+                    : latency;
+            }
             if (result === "error") {
                 throw new Error("HB==Error from processFrame");
             }
@@ -306,7 +354,26 @@ const checkFrame = (video, dims) => {
             const isPositive = result === "nsfw" || result === "face";
             const isFresh =
                 video.HBscene === capturedScene &&
-                Math.abs(video.currentTime - timestamp) <= STALE_FRAME_SECONDS;
+                Math.abs(video.currentTime - timestamp) <= staleWindow();
+            if (isDebug) {
+                debugEvent("detect", {
+                    ...debugVideo(video),
+                    result,
+                    roundtripMs: Math.round(performance.now() - sentAt),
+                    inferMs,
+                    nsfwScores,
+                    ...timing,
+                    age: +(video.currentTime - timestamp).toFixed(3),
+                    ageSinceDraw:
+                        timing &&
+                        +(video.currentTime - timing.drawnAt).toFixed(3),
+                    sceneChanged: video.HBscene !== capturedScene,
+                    fresh: isFresh,
+                    staleWindow: +staleWindow().toFixed(2),
+                    dropped: !isPositive && !isFresh,
+                    paused: video.paused,
+                });
+            }
             if (!isPositive && !isFresh) {
                 return;
             }
@@ -354,23 +421,47 @@ const checkPausedFrame = (video, attempt = 0) => {
 };
 
 // fail closed: cover the video whenever its picture may change before it's been checked
-const blurUntilCleared = (video) => {
+const blurUntilCleared = (video, reason) => {
     if (video.dataset.HBstatus === STATUSES.DISABLED) return;
     video.HBscene = (video.HBscene ?? 0) + 1;
     video.HBcheckedCount = 0;
     video.HBclearCount = 0;
     video.HBregionHistory = [];
-    setBlurMode(video, BLUR_MODES.FULL);
+    setBlurMode(video, BLUR_MODES.FULL, reason);
 };
 
 // detection is far slower than playback, so blur on any cut to a new scene until the detector has seen it
 const watchForSceneChange = (video) => {
     if (video.readyState < HAVE_CURRENT_DATA) return;
+    // the screen refreshes faster than most video, so skip until a new frame is up
+    if (video.requestVideoFrameCallback) {
+        if (!video.HBframeWatch) {
+            video.HBframeWatch = true;
+            const onFrame = () => {
+                video.HBframeCount = (video.HBframeCount ?? 0) + 1;
+                video.requestVideoFrameCallback(onFrame);
+            };
+            video.requestVideoFrameCallback(onFrame);
+        }
+        if (video.HBframeCount === video.HBsceneFrame) return;
+    }
+    // on slow devices, keep the check to a small share of the main thread
+    const now = performance.now();
+    if (
+        now - (video.HBsceneCheckedAt ?? 0) <
+        sceneCheckCost * SCENE_CHECK_SHARE
+    ) {
+        return;
+    }
+    video.HBsceneFrame = video.HBframeCount;
+    video.HBsceneCheckedAt = now;
+    const started = performance.now();
     try {
         if (!sceneCtx) {
+            // no willReadFrequently: that keeps the canvas in software, so every draw would copy
+            // the full-size video frame off the GPU; this way only the tiny result is read back
             sceneCtx = getCanvas(SCENE_WIDTH, SCENE_HEIGHT, true).getContext(
-                "2d",
-                { willReadFrequently: true }
+                "2d"
             );
         }
         sceneCtx.drawImage(video, 0, 0, SCENE_WIDTH, SCENE_HEIGHT);
@@ -391,11 +482,21 @@ const watchForSceneChange = (video) => {
             prevSignature &&
             totalDiff / signature.length > SCENE_CHANGE_THRESHOLD
         ) {
-            blurUntilCleared(video);
+            if (isDebug) {
+                debugEvent("scene", {
+                    ...debugVideo(video),
+                    diff: Math.round(totalDiff / signature.length),
+                    at: video.currentTime,
+                });
+            }
+            blurUntilCleared(video, "scene-cut");
         }
     } catch (e) {
         // unreadable (e.g. cross-origin) frames also fail detection, which is counted there
     }
+    const cost = performance.now() - started;
+    sceneCheckCost = sceneCheckCost * 0.9 + cost * 0.1;
+    if (isDebug) debugSceneCost(video, cost);
 };
 
 const videoDetectionLoop = async (video, { width, height }) => {
@@ -421,6 +522,7 @@ const videoDetectionLoop = async (video, { width, height }) => {
     if (isActive) {
         watchForSceneChange(video);
     }
+    debugTick(video);
     if (isActive && diffTime >= FRAME_RATE) {
         // store the current timestamp
         video.HBprevTime = currTime;
@@ -452,11 +554,11 @@ const videoDetectionLoop = async (video, { width, height }) => {
 const processVideo = async (node) => {
     try {
         // pre-blur: nothing is shown until a frame has been checked
-        blurUntilCleared(node);
+        blurUntilCleared(node, "start");
         if (!node.HBlistening) {
             node.HBlistening = true;
             ["seeking", "waiting", "emptied"].forEach((type) =>
-                node.addEventListener(type, () => blurUntilCleared(node))
+                node.addEventListener(type, () => blurUntilCleared(node, type))
             );
             ["pause", "seeked", "loadeddata"].forEach((type) =>
                 node.addEventListener(type, () => checkPausedFrame(node))
@@ -511,7 +613,7 @@ const processVideoDetections = (
         video.dataset.HBresult = RESULTS.NSFW;
         video.HBcheckedCount = 0;
         video.HBclearCount = 0;
-        setBlurMode(video, BLUR_MODES.FULL);
+        setBlurMode(video, BLUR_MODES.FULL, "nsfw");
         return;
     }
 
@@ -521,7 +623,11 @@ const processVideoDetections = (
         if (!isFresh || !regions.length) {
             video.HBcheckedCount = 0;
             video.HBclearCount = 0;
-            setBlurMode(video, BLUR_MODES.FULL);
+            setBlurMode(
+                video,
+                BLUR_MODES.FULL,
+                isFresh ? "face-no-regions" : "face-stale"
+            );
             return;
         }
         video.HBregionHistory = [
@@ -551,9 +657,9 @@ const processVideoDetections = (
     // a missed detection or two doesn't uncover a person, only a run of clear frames does
     if (video.HBclearCount >= NEGATIVE_THRESHOLD) {
         video.HBregionHistory = [];
-        setBlurMode(video, BLUR_MODES.NONE);
+        setBlurMode(video, BLUR_MODES.NONE, "clear");
     } else if (result === "face" || video.HBblurMode === BLUR_MODES.REGIONS) {
-        setBlurMode(video, BLUR_MODES.REGIONS);
+        setBlurMode(video, BLUR_MODES.REGIONS, result);
     }
 };
 export { processImage, processVideo };

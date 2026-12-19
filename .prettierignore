@@ -3,3 +3,6 @@ dist
 tfjs
 package-lock.json
 src/assets
+debug/out
+debug/logs
+debug/videos
